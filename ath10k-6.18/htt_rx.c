@@ -1005,7 +1005,7 @@ static void ath10k_htt_rx_h_rates(struct ath10k *ar,
 	struct ieee80211_supported_band *sband;
 	u8 *rxd_msdu_payload;
 	u8 cck, rate, bw, sgi, mcs;
-	u8 nss = 0;
+	u8 nss;
 	u8 preamble = 0;
 	u8 group_id;
 	u32 info1, info2, info3;
@@ -1036,6 +1036,7 @@ static void ath10k_htt_rx_h_rates(struct ath10k *ar,
 		cck = info1 & RX_PPDU_START_INFO1_L_SIG_RATE_SELECT;
 		rate = MS(info1, RX_PPDU_START_INFO1_L_SIG_RATE);
 		rate &= ~RX_PPDU_START_RATE_FLAG;
+		nss = 1;
 
 		sband = &ar->mac.sbands[status->band];
 		status->rate_idx = ath10k_mac_hw_rate_to_idx(sband, rate, cck);
@@ -1298,7 +1299,7 @@ static void ath10k_htt_rx_h_signal(struct ath10k *ar,
 			}
 			sums[i] =
 #endif
-			status->chain_signal[i] = nf + adjust[status->nss]
+			status->chain_signal[i] = nf + adjust[status->nss - 1]
 				+ (sum_ext ? ath10k_sum_sigs(rxd_ppdu_start->rssi_chains[i].pri20_mhz,
 							     rxd_ppdu_start->rssi_chains[i].ext20_mhz,
 							     rxd_ppdu_start->rssi_chains[i].ext40_mhz,
@@ -3854,7 +3855,7 @@ static void ath10k_htt_rx_tx_mode_switch_ind(struct ath10k *ar,
 	info1 = le16_to_cpu(resp->tx_mode_switch_ind.info1);
 
 	enable = !!(info0 & HTT_TX_MODE_SWITCH_IND_INFO0_ENABLE);
-	num_records = MS(info0, HTT_TX_MODE_SWITCH_IND_INFO1_THRESHOLD);
+	num_records = MS(info0, HTT_TX_MODE_SWITCH_IND_INFO0_NUM_RECORDS);
 	mode = MS(info1, HTT_TX_MODE_SWITCH_IND_INFO1_MODE);
 	threshold = MS(info1, HTT_TX_MODE_SWITCH_IND_INFO1_THRESHOLD);
 
