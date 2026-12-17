@@ -238,6 +238,11 @@ static void ath10k_htt_rx_msdu_buff_replenish(struct ath10k_htt *htt)
 	 * improves the average and stability.
 	 */
 	spin_lock_bh(&htt->rx_ring.lock);
+	if (unlikely(htt->rx_confused)) {
+		spin_unlock_bh(&htt->rx_ring.lock);
+		return;
+	}
+
 	num_deficit = htt->rx_ring.fill_level - htt->rx_ring.fill_cnt;
 	num_to_fill = min(ATH10K_HTT_MAX_NUM_REFILL, num_deficit);
 	num_deficit -= num_to_fill;
@@ -2475,15 +2480,13 @@ static int ath10k_htt_rx_handle_amsdu(struct ath10k_htt *htt)
 		return -EIO;
 	}
 	ret = ath10k_htt_rx_amsdu_pop(htt, &amsdu);
+	if (unlikely(ret < 0))
+		htt->rx_confused = true;
 	spin_unlock_bh(&htt->rx_ring.lock);
 
 	if (ret < 0) {
 		ath10k_warn(ar, "rx ring became corrupted: %d\n", ret);
 		__skb_queue_purge(&amsdu);
-		/* FIXME: It's probably a good idea to reboot the
-		 * device instead of leaving it inoperable.
-		 */
-		htt->rx_confused = true;
 		return ret;
 	}
 
@@ -4724,52 +4727,47 @@ int ath10k_htt_txrx_compl_task(struct ath10k *ar, int budget)
 	struct sk_buff_head tx_ind_q;
 	struct sk_buff *skb;
 	unsigned long flags;
-	int quota = 0, done, ret;
-	bool resched_napi = false;
+	int quota = 0, work, ret;
 
-	__skb_queue_head_init(&tx_ind_q);
+	if (!budget || unlikely(htt->rx_confused))
+		goto tx;
 
-	/* Process pending frames before dequeuing more data
-	 * from hardware.
+	/* Bound preparation independently of delivery. One indication
+	 * can produce several MSDUs or none at all.
 	 */
-	quota = ath10k_htt_rx_deliver_msdu(ar, quota, budget);
-	if (quota == budget) {
-		resched_napi = true;
-		goto exit;
-	}
+	quota = ath10k_htt_rx_deliver_msdu(ar, 0, budget);
+	work = quota;
 
-	while ((skb = skb_dequeue(&htt->rx_in_ord_compl_q))) {
+	while (work < budget && (skb = skb_dequeue(&htt->rx_in_ord_compl_q))) {
 		spin_lock_bh(&htt->rx_ring.lock);
 		ret = ath10k_htt_rx_in_ord_ind(ar, skb);
 		spin_unlock_bh(&htt->rx_ring.lock);
 
 		dev_kfree_skb_any(skb);
-		if (ret == -EIO) {
-			resched_napi = true;
-			goto exit;
-		}
+		if (ret == -EIO)
+			goto recover;
+		work++;
 	}
 
-	while (atomic_read(&htt->num_mpdus_ready)) {
+	while (work < budget && atomic_read(&htt->num_mpdus_ready)) {
 		ret = ath10k_htt_rx_handle_amsdu(htt);
-		if (ret == -EIO) {
-			resched_napi = true;
-			goto exit;
-		}
+		if (ret < 0)
+			goto recover;
 		atomic_dec(&htt->num_mpdus_ready);
+		work++;
 	}
 
-	/* Deliver received data after processing data from hardware */
 	quota = ath10k_htt_rx_deliver_msdu(ar, quota, budget);
+	quota = max(quota, work);
+	goto tx;
 
-	/* From NAPI documentation:
-	 *  The napi poll() function may also process TX completions, in which
-	 *  case if it processes the entire TX ring then it should count that
-	 *  work as the rest of the budget.
-	 */
-	if ((quota < budget) && !kfifo_is_empty(&htt->txdone_fifo))
-		quota = budget;
+recover:
+	/* Only the poll that set rx_confused requests recovery. */
+	if (READ_ONCE(ar->state) == ATH10K_STATE_ON)
+		ath10k_core_start_recovery(ar);
+	quota = work;
 
+tx:
 	/* kfifo_get: called only within txrx_tasklet so it's neatly serialized.
 	 * From kfifo_get() documentation:
 	 *  Note that with only one concurrent reader and one concurrent writer,
@@ -4778,8 +4776,12 @@ int ath10k_htt_txrx_compl_task(struct ath10k *ar, int budget)
 	while (kfifo_get(&htt->txdone_fifo, &tx_done))
 		ath10k_txrx_tx_unref(htt, &tx_done);
 
+	if (!budget || unlikely(htt->rx_confused))
+		return quota;
+
 	ath10k_mac_tx_push_pending(ar);
 
+	__skb_queue_head_init(&tx_ind_q);
 	spin_lock_irqsave(&htt->tx_fetch_ind_q.lock, flags);
 	skb_queue_splice_init(&htt->tx_fetch_ind_q, &tx_ind_q);
 	spin_unlock_irqrestore(&htt->tx_fetch_ind_q.lock, flags);
@@ -4789,14 +4791,9 @@ int ath10k_htt_txrx_compl_task(struct ath10k *ar, int budget)
 		dev_kfree_skb_any(skb);
 	}
 
-exit:
 	ath10k_htt_rx_msdu_buff_replenish(htt);
-	/* In case of rx failure or more data to read, report budget
-	 * to reschedule NAPI poll
-	 */
-	done = resched_napi ? budget : quota;
 
-	return done;
+	return quota;
 }
 EXPORT_SYMBOL(ath10k_htt_txrx_compl_task);
 

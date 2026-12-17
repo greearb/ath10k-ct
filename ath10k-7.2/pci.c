@@ -3463,7 +3463,8 @@ static int ath10k_pci_napi_poll(struct napi_struct *ctx, int budget)
 		wake_up(&ar->wmi.tx_credits_wq);
 		ath10k_pci_fw_crashed_clear(ar);
 		ath10k_pci_fw_crashed_dump(ar);
-		napi_complete(ctx);
+		if (budget)
+			napi_complete(ctx);
 		return done;
 	}
 
@@ -3471,8 +3472,7 @@ static int ath10k_pci_napi_poll(struct napi_struct *ctx, int budget)
 
 	done = ath10k_htt_txrx_compl_task(ar, budget);
 
-	if (done < budget) {
-		napi_complete_done(ctx, done);
+	if (done < budget && napi_complete_done(ctx, done)) {
 		/* In case of MSI, it is possible that interrupts are received
 		 * while NAPI poll is inprogress. So pending interrupts that are
 		 * received after processing all copy engine pipes by NAPI poll
