@@ -102,6 +102,7 @@
 extern int _modparam_ofdm_peak_power_rssi;
 
 struct ath10k;
+struct nvmem_cell;
 
 static inline const char *ath10k_bus_str(enum ath10k_bus bus)
 {
@@ -1350,6 +1351,7 @@ struct ath10k {
 
 	const char *board_name;
 
+	struct nvmem_cell *pre_cal_cell;
 	const struct firmware *pre_cal_file;
 	const struct firmware *cal_file;
 

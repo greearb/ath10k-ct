@@ -2345,7 +2345,10 @@ static int ath10k_download_cal_nvmem(struct ath10k *ar, const char *cell_name)
 	size_t len;
 	int ret;
 
-	cell = devm_nvmem_cell_get(ar->dev, cell_name);
+	if (ar->pre_cal_cell && !strcmp(cell_name, "pre-calibration"))
+		cell = ar->pre_cal_cell;
+	else
+		cell = devm_nvmem_cell_get(ar->dev, cell_name);
 	if (IS_ERR(cell)) {
 		ret = PTR_ERR(cell);
 		return ret;
@@ -2827,8 +2830,8 @@ static int ath10k_download_cal_data(struct ath10k *ar)
 	int ret;
 
 	ret = ath10k_core_pre_cal_config(ar);
-	if (ret == 0)
-		return 0;
+	if (!ret || ret == -EPROBE_DEFER)
+		return ret;
 
 	ath10k_dbg(ar, ATH10K_DBG_BOOT,
 		   "pre cal download procedure failed, try cal file: %d\n",
@@ -4266,6 +4269,8 @@ static int ath10k_core_probe_fw(struct ath10k *ar)
 	if (!test_bit(ATH10K_FW_FEATURE_NON_BMI,
 		      ar->normal_mode_fw.fw_file.fw_features)) {
 		ret = ath10k_core_pre_cal_download(ar);
+		if (ret == -EPROBE_DEFER)
+			goto err_free_firmware_files;
 		if (ret) {
 			/* pre calibration data download is not necessary
 			 * for all the chipsets. Ignore failures and continue.
@@ -4657,6 +4662,8 @@ void ath10k_core_destroy(struct ath10k *ar)
 	ath10k_coredump_destroy(ar);
 	ath10k_htt_tx_destroy(&ar->htt);
 	ath10k_wmi_free_host_mem(ar);
+	if (ar->pre_cal_cell)
+		nvmem_cell_put(ar->pre_cal_cell);
 	ath10k_mac_destroy(ar);
 }
 EXPORT_SYMBOL(ath10k_core_destroy);

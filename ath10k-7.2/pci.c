@@ -10,6 +10,8 @@
 #include <linux/interrupt.h>
 #include <linux/spinlock.h>
 #include <linux/bitops.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 
 #include "core.h"
 #include "debug.h"
@@ -3789,6 +3791,20 @@ int ath10k_pci_setup_resource(struct ath10k *ar)
 	struct ath10k_ce *ce = ath10k_ce_priv(ar);
 	int ret;
 
+	/* PCI and AHB must defer before firmware registration runs in a worker. */
+	if (of_property_match_string(ar->dev->of_node, "nvmem-cell-names",
+				     "pre-calibration") >= 0) {
+		struct nvmem_cell *cell;
+
+		cell = nvmem_cell_get(ar->dev, "pre-calibration");
+		if (IS_ERR(cell)) {
+			if (PTR_ERR(cell) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+		} else {
+			ar->pre_cal_cell = cell;
+		}
+	}
+
 	spin_lock_init(&ce->ce_lock);
 	spin_lock_init(&ar_pci->ps_lock);
 	mutex_init(&ar_pci->ce_diag_mutex);
@@ -3965,7 +3981,8 @@ static int __ath10k_pci_probe(struct pci_dev *pdev,
 
 	ret = ath10k_pci_setup_resource(ar);
 	if (ret) {
-		ath10k_err(ar, "failed to setup resource: %d\n", ret);
+		if (ret != -EPROBE_DEFER)
+			ath10k_err(ar, "failed to setup resource: %d\n", ret);
 		goto err_core_destroy;
 	}
 
@@ -4073,7 +4090,7 @@ static int ath10k_pci_probe(struct pci_dev *pdev,
 	int rv;
 	do {
 		rv = __ath10k_pci_probe(pdev, pci_dev);
-		if (rv == 0)
+		if (rv == 0 || rv == -EPROBE_DEFER)
 			return rv;
 		pr_err("ath10k: failed to probe PCI : %d, retry-count: %d\n", rv, cnt);
 		mdelay(10); /* let the ath10k firmware gerbil take a small break */

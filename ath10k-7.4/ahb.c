@@ -274,7 +274,7 @@ static int ath10k_ahb_release_reset(struct ath10k *ar)
 	return 0;
 }
 
-static void ath10k_ahb_halt_axi_bus(struct ath10k *ar, u32 haltreq_reg,
+static int ath10k_ahb_halt_axi_bus(struct ath10k *ar, u32 haltreq_reg,
 				    u32 haltack_reg)
 {
 	unsigned long timeout;
@@ -297,18 +297,22 @@ static void ath10k_ahb_halt_axi_bus(struct ath10k *ar, u32 haltreq_reg,
 
 	if (!(val & AHB_AXI_BUS_HALT_ACK)) {
 		ath10k_err(ar, "failed to halt axi bus: %d\n", val);
-		return;
+		val = ath10k_ahb_tcsr_read32(ar, haltreq_reg);
+		ath10k_ahb_tcsr_write32(ar, haltreq_reg,
+					 val & ~AHB_AXI_BUS_HALT_REQ);
+		return -ETIMEDOUT;
 	}
 
 	ath10k_dbg(ar, ATH10K_DBG_AHB, "axi bus halted\n");
+	return 0;
 }
 
-static void ath10k_ahb_halt_chip(struct ath10k *ar)
+static int ath10k_ahb_halt_chip(struct ath10k *ar)
 {
 	struct ath10k_ahb *ar_ahb = ath10k_ahb_priv(ar);
 	u32 core_id, glb_cfg_reg, haltreq_reg, haltack_reg;
 	u32 val;
-	int ret;
+	int ret, err = 0;
 
 	if (IS_ERR_OR_NULL(ar_ahb->core_cold_rst) ||
 	    IS_ERR_OR_NULL(ar_ahb->radio_cold_rst) ||
@@ -316,7 +320,7 @@ static void ath10k_ahb_halt_chip(struct ath10k *ar)
 	    IS_ERR_OR_NULL(ar_ahb->radio_srif_rst) ||
 	    IS_ERR_OR_NULL(ar_ahb->cpu_init_rst)) {
 		ath10k_err(ar, "rst ctrl(s) is/are not initialized\n");
-		return;
+		return -EINVAL;
 	}
 
 	core_id = ath10k_ahb_read32(ar, ATH10K_AHB_WLAN_CORE_ID_REG);
@@ -335,38 +339,55 @@ static void ath10k_ahb_halt_chip(struct ath10k *ar)
 	default:
 		ath10k_err(ar, "invalid core id %d found, skipping reset sequence\n",
 			   core_id);
-		return;
+		return -EINVAL;
 	}
 
-	ath10k_ahb_halt_axi_bus(ar, haltreq_reg, haltack_reg);
+	ret = ath10k_ahb_halt_axi_bus(ar, haltreq_reg, haltack_reg);
+	if (ret)
+		return ret;
 
 	val = ath10k_ahb_tcsr_read32(ar, glb_cfg_reg);
 	val |= TCSR_WIFIX_GLB_CFG_DISABLE_CORE_CLK;
 	ath10k_ahb_tcsr_write32(ar, glb_cfg_reg, val);
 
 	ret = reset_control_assert(ar_ahb->core_cold_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to assert core cold rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
 	msleep(1);
 
 	ret = reset_control_assert(ar_ahb->radio_cold_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to assert radio cold rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
 	msleep(1);
 
 	ret = reset_control_assert(ar_ahb->radio_warm_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to assert radio warm rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
 	msleep(1);
 
 	ret = reset_control_assert(ar_ahb->radio_srif_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to assert radio srif rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
 	msleep(1);
 
 	ret = reset_control_assert(ar_ahb->cpu_init_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to assert cpu init rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
 	msleep(10);
 
 	/* Clear halt req and core clock disable req before
@@ -381,10 +402,17 @@ static void ath10k_ahb_halt_chip(struct ath10k *ar)
 	ath10k_ahb_tcsr_write32(ar, glb_cfg_reg, val);
 
 	ret = reset_control_deassert(ar_ahb->core_cold_rst);
-	if (ret)
+	if (ret) {
 		ath10k_err(ar, "failed to deassert core cold rst: %d\n", ret);
+		if (!err)
+			err = ret;
+	}
+
+	if (err)
+		return err;
 
 	ath10k_dbg(ar, ATH10K_DBG_AHB, "core %d reset done\n", core_id);
+	return 0;
 }
 
 static irqreturn_t ath10k_ahb_interrupt_handler(int irq, void *arg)
@@ -593,14 +621,12 @@ static int ath10k_ahb_chip_reset(struct ath10k *ar)
 {
 	int ret;
 
-	ath10k_ahb_halt_chip(ar);
-	ath10k_ahb_clock_disable(ar);
-
-	ret = ath10k_ahb_prepare_device(ar);
+	ret = ath10k_ahb_halt_chip(ar);
 	if (ret)
 		return ret;
 
-	return 0;
+	ath10k_ahb_clock_disable(ar);
+	return ath10k_ahb_prepare_device(ar);
 }
 
 static int ath10k_ahb_wake_target_cpu(struct ath10k *ar)
@@ -769,7 +795,8 @@ static int ath10k_ahb_probe(struct platform_device *pdev)
 
 	ret = ath10k_pci_setup_resource(ar);
 	if (ret) {
-		ath10k_err(ar, "failed to setup resource: %d\n", ret);
+		if (ret != -EPROBE_DEFER)
+			ath10k_err(ar, "failed to setup resource: %d\n", ret);
 		goto err_resource_deinit;
 	}
 
